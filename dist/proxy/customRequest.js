@@ -32,6 +32,9 @@ var __importStar = (this && this.__importStar) || (function () {
         return result;
     };
 })();
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.getProxyMetrics = getProxyMetrics;
 exports.stopCustomRequests = stopCustomRequests;
@@ -41,6 +44,7 @@ const http = __importStar(require("http"));
 const https = __importStar(require("https"));
 const crypto_1 = require("crypto");
 const string_decoder_1 = require("string_decoder");
+const electron_log_1 = __importDefault(require("electron-log"));
 const providers_1 = require("../providers");
 const googleAccounts_1 = require("../googleAccounts");
 const googlePoolPolicy_1 = require("../googlePoolPolicy");
@@ -310,6 +314,8 @@ async function runCustomModelRequest(res, primary, originalBody, isStream, allMo
     res.once('close', onClose);
     let completed = false;
     let upstreamOutput = false;
+    let lastHeaderLatencyMs;
+    let firstTokenMs;
     const deadline = Date.now() + (primary.retryBudgetMs ?? Math.max(primary.timeout ?? 900000, 900000));
     let failure = new UpstreamError('No configured model is currently available.', 503);
     let effectiveModel = primary;
@@ -400,6 +406,8 @@ async function runCustomModelRequest(res, primary, originalBody, isStream, allMo
                         throw new UpstreamError('Request retry budget exhausted.', 504, false);
                     effectiveModel = model;
                     diagnostic.resetUsage();
+                    lastHeaderLatencyMs = undefined;
+                    firstTokenMs = undefined;
                     const format = (0, providers_1.resolveApiFormat)(model.provider, model.apiFormat);
                     const externalName = model.externalModelName || model.name.replace(/^models\//, '');
                     if (cloudCode) {
@@ -495,6 +503,7 @@ async function runCustomModelRequest(res, primary, originalBody, isStream, allMo
                         request.end(JSON.stringify(payload));
                     });
                     headerLatencyMs = Date.now() - upstreamStartedAt;
+                    lastHeaderLatencyMs = headerLatencyMs;
                     const status = upstream.statusCode || 502;
                     if (status < 200 || status >= 300) {
                         const errorBody = status === 400 ||
@@ -564,8 +573,11 @@ async function runCustomModelRequest(res, primary, originalBody, isStream, allMo
                                 chunk.delta?.text ||
                                 chunk.delta?.thinking ||
                                 chunk.delta?.partial_json ||
-                                chunk.candidates?.[0]?.content?.parts?.length)
+                                chunk.candidates?.[0]?.content?.parts?.length) {
+                                if (firstTokenMs === undefined)
+                                    firstTokenMs = Math.max(0, Date.now() - upstreamStartedAt);
                                 upstreamOutput = true;
+                            }
                             if (chunk.type === 'message_stop' ||
                                 chunk.choices?.[0]?.finish_reason ||
                                 chunk.candidates?.[0]?.finishReason)
@@ -669,6 +681,8 @@ async function runCustomModelRequest(res, primary, originalBody, isStream, allMo
                             (format === 'anthropic' && !Array.isArray(parsed.content)))
                             throw new UpstreamError('Upstream returned an invalid completion.');
                         if (parsed.choices?.[0]?.message?.tool_calls?.length) {
+                            if (firstTokenMs === undefined)
+                                firstTokenMs = Math.max(0, Date.now() - upstreamStartedAt);
                             upstreamOutput = true;
                             for (const tool of parsed.choices[0].message.tool_calls)
                                 validateToolArguments(tool.function?.arguments);
@@ -792,12 +806,34 @@ async function runCustomModelRequest(res, primary, originalBody, isStream, allMo
         res.removeListener('close', onClose);
         controllers.delete(controller);
         counts.active -= 1;
-        diagnostic.finish({
+        const record = diagnostic.finish({
             outcome: signal.aborted ? 'cancelled' : completed ? 'succeeded' : 'failed',
             status: signal.aborted ? undefined : completed ? 200 : failure.status,
             model: effectiveModel.name,
             provider: effectiveModel.provider,
         });
+        if (record) {
+            const modelLabel = String(effectiveModel.displayName || effectiveModel.name)
+                .replace(/[\x00-\x1f\x7f]/g, '')
+                .slice(0, 160);
+            const ttfbMs = firstTokenMs ?? lastHeaderLatencyMs;
+            const parts = [`outcome=${record.outcome}`];
+            if (record.status !== undefined)
+                parts.push(`status=${record.status}`);
+            parts.push(`total=${record.latencyMs}ms`);
+            if (ttfbMs !== undefined)
+                parts.push(`ttfb=${ttfbMs}ms`);
+            if (record.inputTokens !== undefined)
+                parts.push(`in=${record.inputTokens}`);
+            if (record.cachedTokens !== undefined)
+                parts.push(`cache=${record.cachedTokens}`);
+            if (record.outputTokens !== undefined) {
+                parts.push(`out=${record.outputTokens}`);
+                const tps = (record.outputTokens / (Math.max(1, record.latencyMs) / 1000)).toFixed(1);
+                parts.push(`tps=${tps}`);
+            }
+            electron_log_1.default.info(`[Proxy] Completed custom model ${modelLabel} (${parts.join(', ')})`);
+        }
         if (!completed) {
             if (signal.aborted)
                 counts.cancelled += 1;

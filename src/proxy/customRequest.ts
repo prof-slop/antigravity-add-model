@@ -2,6 +2,7 @@ import * as http from 'http';
 import * as https from 'https';
 import { createHash, randomUUID } from 'crypto';
 import { StringDecoder } from 'string_decoder';
+import log from 'electron-log';
 import type { CustomModel } from '../proxy';
 import { describeOpencodeAccessError, isOpencodeEndpoint, resolveApiFormat } from '../providers';
 import {
@@ -309,6 +310,8 @@ export async function runCustomModelRequest(
   res.once('close', onClose);
   let completed = false;
   let upstreamOutput = false;
+  let lastHeaderLatencyMs: number | undefined;
+  let firstTokenMs: number | undefined;
   const deadline = Date.now() + (primary.retryBudgetMs ?? Math.max(primary.timeout ?? 900_000, 900_000));
   let failure = new UpstreamError('No configured model is currently available.', 503);
   let effectiveModel = primary;
@@ -394,6 +397,8 @@ export async function runCustomModelRequest(
           if (remaining <= 0) throw new UpstreamError('Request retry budget exhausted.', 504, false);
           effectiveModel = model;
           diagnostic.resetUsage();
+          lastHeaderLatencyMs = undefined;
+          firstTokenMs = undefined;
           const format = resolveApiFormat(model.provider, model.apiFormat);
           const externalName = model.externalModelName || model.name.replace(/^models\//, '');
           if (cloudCode) {
@@ -521,6 +526,7 @@ export async function runCustomModelRequest(
             request.end(JSON.stringify(payload));
           });
           headerLatencyMs = Date.now() - upstreamStartedAt;
+          lastHeaderLatencyMs = headerLatencyMs;
           const status = upstream.statusCode || 502;
           if (status < 200 || status >= 300) {
             const errorBody =
@@ -597,8 +603,10 @@ export async function runCustomModelRequest(
                 chunk.delta?.thinking ||
                 chunk.delta?.partial_json ||
                 chunk.candidates?.[0]?.content?.parts?.length
-              )
+              ) {
+                if (firstTokenMs === undefined) firstTokenMs = Math.max(0, Date.now() - upstreamStartedAt);
                 upstreamOutput = true;
+              }
               if (
                 chunk.type === 'message_stop' ||
                 chunk.choices?.[0]?.finish_reason ||
@@ -704,6 +712,7 @@ export async function runCustomModelRequest(
             )
               throw new UpstreamError('Upstream returned an invalid completion.');
             if (parsed.choices?.[0]?.message?.tool_calls?.length) {
+              if (firstTokenMs === undefined) firstTokenMs = Math.max(0, Date.now() - upstreamStartedAt);
               upstreamOutput = true;
               for (const tool of parsed.choices[0].message.tool_calls) validateToolArguments(tool.function?.arguments);
             }
@@ -835,12 +844,30 @@ export async function runCustomModelRequest(
     res.removeListener('close', onClose);
     controllers.delete(controller);
     counts.active -= 1;
-    diagnostic.finish({
+    const record = diagnostic.finish({
       outcome: signal.aborted ? 'cancelled' : completed ? 'succeeded' : 'failed',
       status: signal.aborted ? undefined : completed ? 200 : failure.status,
       model: effectiveModel.name,
       provider: effectiveModel.provider,
     });
+    if (record) {
+      const modelLabel = String(effectiveModel.displayName || effectiveModel.name)
+        .replace(/[\x00-\x1f\x7f]/g, '')
+        .slice(0, 160);
+      const ttfbMs = firstTokenMs ?? lastHeaderLatencyMs;
+      const parts = [`outcome=${record.outcome}`];
+      if (record.status !== undefined) parts.push(`status=${record.status}`);
+      parts.push(`total=${record.latencyMs}ms`);
+      if (ttfbMs !== undefined) parts.push(`ttfb=${ttfbMs}ms`);
+      if (record.inputTokens !== undefined) parts.push(`in=${record.inputTokens}`);
+      if (record.cachedTokens !== undefined) parts.push(`cache=${record.cachedTokens}`);
+      if (record.outputTokens !== undefined) {
+        parts.push(`out=${record.outputTokens}`);
+        const tps = (record.outputTokens / (Math.max(1, record.latencyMs) / 1000)).toFixed(1);
+        parts.push(`tps=${tps}`);
+      }
+      log.info(`[Proxy] Completed custom model ${modelLabel} (${parts.join(', ')})`);
+    }
     if (!completed) {
       if (signal.aborted) counts.cancelled += 1;
       else counts.failed += 1;

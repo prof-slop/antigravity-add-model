@@ -80,13 +80,17 @@ export function beginDiagnosticRequest(input: {
         update('cachedTokens', u.cachedContentTokenCount);
       }
     },
-    finish(result: { outcome: DiagnosticOutcome; status?: number; model?: string; provider?: string }): void {
-      if (finished) return;
+    finish(result: {
+      outcome: DiagnosticOutcome;
+      status?: number;
+      model?: string;
+      provider?: string;
+    }): DiagnosticRequest | undefined {
+      if (finished) return undefined;
       finished = true;
       active = Math.max(0, active - 1);
-      if (requestEpoch !== epoch) return;
       const status = count(result.status);
-      requests.unshift({
+      const record: DiagnosticRequest = {
         id: randomUUID(),
         timestamp,
         model: label(result.model ?? input.model),
@@ -97,8 +101,12 @@ export function beginDiagnosticRequest(input: {
         ...(status !== undefined && status >= 100 && status <= 599 ? { status } : {}),
         latencyMs: Math.max(0, Date.now() - timestamp),
         ...usage,
-      });
-      requests.length = Math.min(requests.length, MAX_REQUESTS);
+      };
+      if (requestEpoch === epoch) {
+        requests.unshift(record);
+        requests.length = Math.min(requests.length, MAX_REQUESTS);
+      }
+      return record;
     },
   };
 }

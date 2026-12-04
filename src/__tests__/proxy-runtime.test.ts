@@ -1,6 +1,7 @@
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import * as http from 'node:http';
 import { randomUUID } from 'node:crypto';
+import log from 'electron-log';
 import type { CustomModel } from '../proxy';
 import { buildFallbackChain, getProxyMetrics, runCustomModelRequest, stopCustomRequests } from '../proxy/customRequest';
 import { stopCleanupInterval } from '../proxy/shared';
@@ -1815,5 +1816,44 @@ describe('provider and configuration contracts', () => {
     expect(parseRetryAfter('2')).toBe(2000);
     expect(parseRetryAfter(new Date(5000).toUTCString(), 1000)).toBe(4000);
     expect(parseRetryAfter('999999')).toBe(30000);
+  });
+
+  it('logs a compact latency and usage summary line on custom model request completion', async () => {
+    const infoSpy = vi.mocked(log.info);
+    infoSpy.mockClear();
+    const upstream = await serve((_req, res) => {
+      res.setHeader('Content-Type', 'text/event-stream');
+      sse(res, { choices: [{ delta: { content: 'hello' }, finish_reason: null }] });
+      sse(res, { choices: [{ delta: {}, finish_reason: 'stop' }] });
+      sse(res, {
+        choices: [],
+        usage: {
+          prompt_tokens: 1200,
+          completion_tokens: 150,
+          total_tokens: 1350,
+          prompt_tokens_details: { cached_tokens: 1000 },
+        },
+      });
+      sse(res, '[DONE]');
+      res.end();
+    });
+    const m = model(upstream, { displayName: 'DeepSeek Flash Test' });
+    const response = await fetch(await proxy([m], true));
+    expect(response.status).toBe(200);
+    await response.text();
+
+    const summaryCall = infoSpy.mock.calls
+      .map((args) => args.map(String).join(' '))
+      .find((line) => line.includes('[Proxy] Completed custom model DeepSeek Flash Test'));
+    expect(summaryCall).toBeDefined();
+    expect(summaryCall).toMatch(/outcome=succeeded/);
+    expect(summaryCall).toMatch(/status=200/);
+    expect(summaryCall).toMatch(/total=\d+ms/);
+    expect(summaryCall).toMatch(/ttfb=\d+ms/);
+    expect(summaryCall).toMatch(/in=1200/);
+    expect(summaryCall).toMatch(/cache=1000/);
+    expect(summaryCall).toMatch(/out=150/);
+    expect(summaryCall).toMatch(/tps=\d+(\.\d+)?/);
+    expect(summaryCall).not.toContain('secret-test-token');
   });
 });

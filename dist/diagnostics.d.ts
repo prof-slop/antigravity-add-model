@@ -27,7 +27,7 @@ export declare function beginDiagnosticRequest(input: {
         status?: number;
         model?: string;
         provider?: string;
-    }): void;
+    }): DiagnosticRequest | undefined;
 };
 export declare function getDiagnostics(): {
     success: boolean;
