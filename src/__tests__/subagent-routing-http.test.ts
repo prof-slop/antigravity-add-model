@@ -865,7 +865,12 @@ describe('built-in parent to custom subagent through native Google HTTP forwardi
   it('relaxes both native schema forms while preserving unrelated enum constraints', async () => {
     const builtin = await nativeFixture({ transport: 'cloud-code', stream: false });
     const upstream = await providerFixture(() => undefined);
-    const proxy = await fixture([model(upstream.url, 'openai', 'child')], builtin.url);
+    const customChild = {
+      ...model(upstream.url, 'openai', 'child'),
+      displayName: 'Child Flash',
+      description: 'Fast worker for diagrams and subtasks.',
+    };
+    const proxy = await fixture([customChild], builtin.url);
     const parameters = structuredClone(schema.functionDeclarations[0].parametersJsonSchema);
     const tools = [
       {
@@ -900,6 +905,11 @@ describe('built-in parent to custom subagent through native Google HTTP forwardi
       expect(modified.properties.Subagents.items.properties.Model).toHaveProperty(
         'description',
         expect.stringContaining('exact saved name'),
+      );
+      expect(modified.properties.Subagents.items.properties.Model.description).toContain('models/child');
+      expect(modified.properties.Subagents.items.properties.Model.description).toContain('Child Flash');
+      expect(modified.properties.Subagents.items.properties.Model.description).toContain(
+        'Fast worker for diagrams and subtasks.',
       );
       expect(modified.properties.Subagents.items.required).toEqual(['Model', 'Prompt']);
     }

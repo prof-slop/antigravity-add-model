@@ -1617,6 +1617,7 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): voi
             actualGeminiBody,
             (selector) => resolveConfiguredSubagentModel(customModels, selector)?.name,
             requestedCustomModel?.name,
+            customModels,
           );
           const matchedCustomModel = prepared.modelName
             ? resolveConfiguredSubagentModel(customModels, prepared.modelName)
@@ -1694,6 +1695,7 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): voi
           geminiBody,
           (selector) => resolveConfiguredSubagentModel(customModels, selector)?.name,
           requestedCustomModel?.name,
+          customModels,
         );
         const matchedCustomModel = prepared.modelName
           ? resolveConfiguredSubagentModel(customModels, prepared.modelName)

@@ -388,6 +388,66 @@ describe('subagent routing at the common Gemini boundary', () => {
     expect(() => bridge.prepareRequest(body, resolve)).toThrow(/initial child prompt/);
   });
 
+  it('routes a child prompt preceded by leading SessionStart hook system messages while still blocking later markers', () => {
+    const bridge = new SubagentRoutingBridge();
+    const emitted = spawn(bridge, ['custom-a', 'custom-b']);
+    const sessionStartHook =
+      'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n' +
+      '<SYSTEM_MESSAGE>\nThe following system message was injected by a SessionStart hook:\nYou have superpowers.\n</SYSTEM_MESSAGE>';
+    const wrappedChildPrompt =
+      'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n' +
+      `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-04T12:46:06Z sender=parent priority=MESSAGE_PRIORITY_HIGH content=${prompt(emitted)}\n</SYSTEM_MESSAGE>`;
+
+    const body: GeminiBody = {
+      conversationId: 'child-with-hook',
+      contents: [
+        { role: 'user', parts: [{ text: sessionStartHook }] },
+        { role: 'user', parts: [{ text: wrappedChildPrompt }] },
+      ],
+    };
+    const firstTurn = bridge.prepareRequest(body, resolve);
+    expect(firstTurn.modelName).toBe('custom-a');
+    expect(JSON.stringify(firstTurn.body)).not.toContain('antigravity-subagent-route');
+    expect(firstTurn.body.contents?.[0].parts?.[0].text).toBe(sessionStartHook);
+
+    // Follow-up turn in the same child keeps the route and strips the historical marker cleanly.
+    const secondTurn = bridge.prepareRequest(
+      {
+        conversationId: 'child-with-hook',
+        contents: [
+          ...body.contents!,
+          { role: 'model', parts: [{ text: 'Working on it.' }] },
+          { role: 'user', parts: [{ text: 'Continue.' }] },
+        ],
+      },
+      resolve,
+    );
+    expect(secondTurn.modelName).toBe('custom-a');
+    expect(JSON.stringify(secondTurn.body)).not.toContain('antigravity-subagent-route');
+
+    // A later ordinary user message after an initial prompt still cannot hijack routing.
+    const hijacked: GeminiBody = {
+      conversationId: 'other-child-with-hook',
+      contents: [
+        { role: 'user', parts: [{ text: sessionStartHook }] },
+        { role: 'user', parts: [{ text: 'Initial ordinary user prompt' }] },
+        { role: 'user', parts: [{ text: prompt(emitted, 1) }] },
+      ],
+    };
+    expect(() => bridge.prepareRequest(hijacked, resolve)).toThrow(/initial child prompt/);
+
+    // A marker injected after a model turn is also rejected even if only a SessionStart hook preceded the model turn.
+    const afterModel: GeminiBody = {
+      conversationId: 'after-model-with-hook',
+      contents: [
+        { role: 'user', parts: [{ text: sessionStartHook }] },
+        { role: 'model', parts: [{ text: 'Hello' }] },
+        { role: 'user', parts: [{ text: prompt(emitted, 1) }] },
+      ],
+    };
+    expect(() => bridge.prepareRequest(afterModel, resolve)).toThrow(/initial child prompt/);
+  });
+
   it('rejects an unissued child marker and does not mutate the caller body', () => {
     const bridge = new SubagentRoutingBridge();
     const body = child('Prompt\n\n[antigravity-subagent-route:11111111-1111-4111-8111-111111111111]');
@@ -594,6 +654,58 @@ describe('subagent routing at the common Gemini boundary', () => {
     }[];
     expect(tools[0].functionDeclarations[0].parameters.properties.Model.enum).toBeUndefined();
     expect(tools[0].functionDeclarations[0].parameters.properties.Model.description).toContain('exact saved name');
+  });
+
+  it('lists enabled configured custom models and their descriptions in invoke_subagent Model description', () => {
+    const bridge = new SubagentRoutingBridge();
+    const flatSchema = {
+      type: 'object',
+      properties: {
+        Model: { type: 'string', enum: ['inherit', 'flash_lite', 'flash', 'pro'] },
+        Prompt: { type: 'string' },
+      },
+      required: ['Prompt'],
+    };
+    const body: GeminiBody = {
+      ...parent(),
+      tools: [{ functionDeclarations: [{ name: 'invoke_subagent', parameters: flatSchema }] }],
+    };
+    const prepared = bridge.prepareRequest(body, resolve, undefined, [
+      {
+        name: 'models/opencode-go/deepseek-v4.1-flash',
+        displayName: 'DeepSeek V4.1 Flash 1017',
+        description: 'Fast worker for diagrams\nand quick coding.',
+        enabled: true,
+      },
+      {
+        name: 'models/opencode-go/hy4-flash',
+        displayName: 'Hy4 flash',
+        description: 'Fast Hy4 worker for parallel tasks.',
+      },
+      {
+        name: 'models/opencode-go/glm-5.3',
+        displayName: 'GLM-5.3',
+        description: '',
+      },
+      {
+        name: 'models/disabled-model',
+        displayName: 'Disabled Model',
+        description: 'Must not appear.',
+        enabled: false,
+      },
+    ]).body;
+    const tools = prepared.tools as { functionDeclarations: { parameters?: typeof flatSchema }[] }[];
+    const description = tools[0].functionDeclarations[0].parameters!.properties.Model.description as string;
+    expect(description).toContain('exact saved name');
+    expect(description).toContain('models/opencode-go/deepseek-v4.1-flash');
+    expect(description).toContain('DeepSeek V4.1 Flash 1017');
+    expect(description).toContain('Fast worker for diagrams and quick coding.');
+    expect(description).toContain('models/opencode-go/hy4-flash');
+    expect(description).toContain('Hy4 flash');
+    expect(description).toContain('Fast Hy4 worker for parallel tasks.');
+    expect(description).toContain('models/opencode-go/glm-5.3');
+    expect(description).not.toContain('models/disabled-model');
+    expect(description).not.toContain('Must not appear.');
   });
 
   it('rewrites and routes flat invoke_subagent tool calls and restores history', () => {

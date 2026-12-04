@@ -1,5 +1,11 @@
 import type { GeminiBody } from './requestOptions';
 export type SubagentModelResolver = (selector: string) => string | undefined;
+export interface SubagentModelDescriptor {
+    name: string;
+    displayName?: string;
+    description?: string;
+    enabled?: boolean;
+}
 export declare class SubagentRoutingError extends Error {
     readonly status: number;
     constructor(message: string, status?: number);
@@ -40,7 +46,7 @@ export declare class SubagentRoutingBridge {
     private requireBoundModel;
     private validateBinding;
     private bind;
-    prepareRequest(body: GeminiBody, resolve: SubagentModelResolver, requestModelName?: string): {
+    prepareRequest(body: GeminiBody, resolve: SubagentModelResolver, requestModelName?: string, availableModels?: readonly SubagentModelDescriptor[]): {
         body: GeminiBody;
         context: SubagentRoutingContext;
         modelName?: string;

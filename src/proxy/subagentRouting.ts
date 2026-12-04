@@ -4,6 +4,13 @@ import type { GeminiBody } from './requestOptions';
 type JsonObject = Record<string, unknown>;
 export type SubagentModelResolver = (selector: string) => string | undefined;
 
+export interface SubagentModelDescriptor {
+  name: string;
+  displayName?: string;
+  description?: string;
+  enabled?: boolean;
+}
+
 export class SubagentRoutingError extends Error {
   constructor(
     message: string,
@@ -60,6 +67,37 @@ const TIERS = new Set(['inherit', 'flash_lite', 'flash', 'pro']);
 const MARKER = /\[antigravity-subagent-route:([0-9a-f-]{36})\]/g;
 const DESCRIPTION =
   'Model for this subagent: inherit (default), flash_lite, flash, or pro, or the exact saved name of an enabled custom model configured in Antigravity. Display labels and unconfigured model names are not accepted.';
+const MAX_MODEL_LIST_CHARS = 8192;
+
+function singleLine(value: unknown, limit: number): string {
+  return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim().slice(0, limit) : '';
+}
+
+function describeModelParameter(availableModels?: readonly SubagentModelDescriptor[]): string {
+  const enabled = (availableModels || []).filter((model) => model && model.enabled !== false && model.name);
+  if (!enabled.length) return DESCRIPTION;
+  const lines: string[] = [];
+  const header = `${DESCRIPTION}\nConfigured enabled custom models:`;
+  let length = header.length;
+  for (let index = 0; index < enabled.length; index++) {
+    const model = enabled[index];
+    const name = singleLine(model.name, 256);
+    if (!name) continue;
+    const displayName = singleLine(model.displayName, 128);
+    const description = singleLine(model.description, 256);
+    const label = displayName && displayName !== name ? ` (${displayName})` : '';
+    const details = description ? `: ${description}` : '';
+    const line = `\n- \`${name}\`${label}${details}`;
+    if (length + line.length > MAX_MODEL_LIST_CHARS) {
+      const remaining = enabled.length - index;
+      lines.push(`\n- ... (${remaining} more enabled custom model${remaining === 1 ? '' : 's'})`);
+      break;
+    }
+    lines.push(line);
+    length += line.length;
+  }
+  return lines.length ? `${header}${lines.join('')}` : DESCRIPTION;
+}
 
 function object(value: unknown): JsonObject | undefined {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as JsonObject) : undefined;
@@ -159,6 +197,26 @@ function subagents(call: JsonObject): JsonObject[] | undefined {
   }
   return undefined;
 }
+const SESSION_START_HOOK_PREFIX = 'The following is a <SYSTEM_MESSAGE> not actually sent by the user.';
+const SESSION_START_HOOK_MARKER = /<SYSTEM_MESSAGE>\r?\nThe following system message was injected by a SessionStart hook:/;
+
+/** Antigravity injects SessionStart hook messages before a child's initial prompt. */
+function isSessionStartHookMessage(content: { role?: string; parts?: Record<string, unknown>[] }): boolean {
+  if (content.role !== 'user' || !Array.isArray(content.parts) || !content.parts.length) return false;
+  if (content.parts.some((part) => typeof part.text !== 'string' || part.functionCall || part.functionResponse))
+    return false;
+  const text = content.parts
+    .map((part) => part.text as string)
+    .join('')
+    .trim();
+  return (
+    text.startsWith(SESSION_START_HOOK_PREFIX) &&
+    SESSION_START_HOOK_MARKER.test(text) &&
+    text.endsWith('</SYSTEM_MESSAGE>') &&
+    tokens(text).length === 0
+  );
+}
+
 function callKey(scope: string, id: string): string {
   return JSON.stringify([scope, id]);
 }
@@ -293,6 +351,7 @@ export class SubagentRoutingBridge {
     body: GeminiBody,
     resolve: SubagentModelResolver,
     requestModelName?: string,
+    availableModels?: readonly SubagentModelDescriptor[],
   ): {
     body: GeminiBody;
     context: SubagentRoutingContext;
@@ -308,11 +367,19 @@ export class SubagentRoutingBridge {
       httpModelName: requestModelName,
     };
     const contents = prepared.contents || [];
-    const firstUser = contents.findIndex(
-      (content) =>
+    let firstUser = -1;
+    for (let index = 0; index < contents.length; index++) {
+      const content = contents[index];
+      if (content.role === 'model') break;
+      if (
         content.role === 'user' &&
-        content.parts?.some((part) => typeof part.text === 'string' && !part.functionResponse && !part.functionCall),
-    );
+        content.parts?.some((part) => typeof part.text === 'string' && !part.functionResponse && !part.functionCall)
+      ) {
+        if (isSessionStartHookMessage(content)) continue;
+        firstUser = index;
+        break;
+      }
+    }
     const routingTokens = new Set<string>();
     for (let index = 0; index < contents.length; index++) {
       const content = contents[index];
@@ -363,14 +430,15 @@ export class SubagentRoutingBridge {
     }
 
     this.restoreHistory(prepared, context);
-    this.relaxTools(prepared);
+    this.relaxTools(prepared, availableModels);
     this.prune();
     context.modelName = modelName;
     return { body: prepared, context, modelName };
   }
 
-  private relaxTools(body: GeminiBody): void {
+  private relaxTools(body: GeminiBody, availableModels?: readonly SubagentModelDescriptor[]): void {
     if (!Array.isArray(body.tools)) return;
+    const description = describeModelParameter(availableModels);
     for (const group of body.tools) {
       const declarations = object(group)?.functionDeclarations;
       if (!Array.isArray(declarations)) continue;
@@ -390,7 +458,7 @@ export class SubagentRoutingBridge {
             object(object(object(array?.items)?.properties)?.model);
           if (arrayModel) {
             delete arrayModel.enum;
-            arrayModel.description = DESCRIPTION;
+            arrayModel.description = description;
             changed = true;
           }
 
@@ -399,7 +467,7 @@ export class SubagentRoutingBridge {
             object(object(parameters.properties)?.Model) ?? object(object(parameters.properties)?.model);
           if (directModel) {
             delete directModel.enum;
-            directModel.description = DESCRIPTION;
+            directModel.description = description;
             changed = true;
           }
 
