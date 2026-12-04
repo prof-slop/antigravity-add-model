@@ -596,13 +596,24 @@ describe('mapOpenAIToGemini', () => {
     expect(result.usageMetadata!.totalTokenCount).toBe(0);
   });
 
-  it('should handle finish_reason other than stop', () => {
-    const res = {
-      choices: [{ message: { content: 'truncated...' }, finish_reason: 'length' }],
-      usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
-    };
-    const result = mapOpenAIToGemini(res, 'gpt-4o');
-    expect(result.candidates[0].finishReason).toBe('OTHER');
+  it('should map length finish_reason to MAX_TOKENS and unknown reasons to OTHER', () => {
+    const truncated = mapOpenAIToGemini(
+      {
+        choices: [{ message: { content: 'truncated...' }, finish_reason: 'length' }],
+        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+      },
+      'gpt-4o',
+    );
+    expect(truncated.candidates[0].finishReason).toBe('MAX_TOKENS');
+
+    const filtered = mapOpenAIToGemini(
+      {
+        choices: [{ message: { content: '' }, finish_reason: 'content_filter' }],
+        usage: { prompt_tokens: 10, completion_tokens: 0, total_tokens: 10 },
+      },
+      'gpt-4o',
+    );
+    expect(filtered.candidates[0].finishReason).toBe('OTHER');
   });
 });
 
@@ -865,5 +876,33 @@ describe('mapOpenAIChunkToGemini', () => {
       mapOpenAIChunkToGemini({ choices: [{ delta: { content: ' <DS' }, finish_reason: 'stop' }] }, 'test', key)?.content
         .parts,
     ).toEqual([{ text: ' <DS' }]);
+  });
+
+  it('maps streaming finish_reason length to MAX_TOKENS for text and thought-only streams', () => {
+    const textKey = 'stream-length-text';
+    expect(
+      mapOpenAIChunkToGemini({ choices: [{ delta: { content: 'partial' } }] }, 'glm-5.4', textKey)?.content.parts,
+    ).toEqual([{ text: 'partial' }]);
+    const textEnd = mapOpenAIChunkToGemini(
+      { choices: [{ delta: {}, finish_reason: 'length' }] },
+      'glm-5.4',
+      textKey,
+    );
+    expect(textEnd?.finishReason).toBe('MAX_TOKENS');
+    expect(shared.activeStreamContexts.has(textKey)).toBe(false);
+
+    const thoughtKey = 'stream-length-thought';
+    expect(
+      mapOpenAIChunkToGemini({ choices: [{ delta: { reasoning_content: 'still thinking...' } }] }, 'glm-5.4', thoughtKey)
+        ?.content.parts,
+    ).toEqual([{ text: 'still thinking...', thought: true }]);
+    const thoughtEnd = mapOpenAIChunkToGemini(
+      { choices: [{ delta: {}, finish_reason: 'length' }] },
+      'glm-5.4',
+      thoughtKey,
+    );
+    expect(thoughtEnd?.finishReason).toBe('MAX_TOKENS');
+    expect(thoughtEnd?.content.parts).toEqual([]);
+    expect(shared.activeStreamContexts.has(thoughtKey)).toBe(false);
   });
 });

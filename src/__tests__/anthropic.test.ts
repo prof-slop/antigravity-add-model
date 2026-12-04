@@ -231,6 +231,45 @@ describe('mapGeminiToAnthropic', () => {
     expect(result.max_tokens).toBe(16000);
   });
 
+  it('strips thought parts from assistant text and tool-call history turns', () => {
+    const body = {
+      contents: [
+        { role: 'user', parts: [{ text: 'Check config' }] },
+        {
+          role: 'model',
+          parts: [
+            { text: 'Private chain of thought before tool', thought: true },
+            { text: 'Checking now.' },
+            { functionCall: { name: 'view_file', id: 'call_1', args: { AbsolutePath: '/tmp/a' } } },
+          ],
+        },
+        {
+          role: 'user',
+          parts: [{ functionResponse: { name: 'view_file', id: 'call_1', response: { content: 'ok' } } }],
+        },
+        {
+          role: 'model',
+          parts: [
+            { text: 'Private chain of thought before answer', thought: true },
+            { text: 'All good.' },
+          ],
+        },
+      ],
+    };
+    const result = mapGeminiToAnthropic(body, 'claude-sonnet-4');
+    expect(result.messages[1]).toEqual({
+      role: 'assistant',
+      content: [
+        { type: 'text', text: 'Checking now.' },
+        { type: 'tool_use', id: 'call_1', name: 'view_file', input: { AbsolutePath: '/tmp/a' } },
+      ],
+    });
+    expect(result.messages[3]).toEqual({
+      role: 'assistant',
+      content: 'All good.',
+    });
+  });
+
   it('should not set temperature for thinking models', () => {
     const body = {
       contents: [],
@@ -539,6 +578,33 @@ describe('mapAnthropicChunkToGemini', () => {
     );
     expect(result).not.toBeNull();
     expect(result!.finishReason).toBe('STOP');
+  });
+
+  it('maps streaming message_delta stop_reason max_tokens to MAX_TOKENS on message_stop', () => {
+    const streamKey = 'anth-max-tokens';
+    mapAnthropicChunkToGemini(
+      {
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'thinking_delta', thinking: 'long reasoning...' },
+      },
+      'claude-sonnet-4',
+      streamKey,
+    );
+    expect(
+      mapAnthropicChunkToGemini(
+        {
+          type: 'message_delta',
+          delta: { stop_reason: 'max_tokens' },
+        },
+        'claude-sonnet-4',
+        streamKey,
+      ),
+    ).toBeNull();
+    const stop = mapAnthropicChunkToGemini({ type: 'message_stop' }, 'claude-sonnet-4', streamKey);
+    expect(stop).not.toBeNull();
+    expect(stop!.finishReason).toBe('MAX_TOKENS');
+    expect(shared.activeStreamContexts.has(streamKey)).toBe(false);
   });
 
   it('should return null for unknown event types', () => {

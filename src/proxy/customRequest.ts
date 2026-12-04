@@ -28,7 +28,7 @@ import { activeStreamContexts, modelReasoningContent, modelToolCallIds, stateTim
 import { collectToolSchemas } from './translators/utils';
 import { collectArtifactContext } from './artifactMetadata';
 import { omitUnsupportedToolImages } from './translators/images';
-import { detectModelCapabilities } from './modelUtils';
+import { detectModelCapabilities, hasConfiguredReasoning } from './modelUtils';
 import { subagentRouting, SubagentRoutingError } from './subagentRouting';
 import { resolveConfiguredSubagentModel } from './subagentModels';
 import { isGoogleQuotaFailure } from './googlePoolFailover';
@@ -243,7 +243,7 @@ export async function runCustomModelRequest(
   res.once('close', onClose);
   let completed = false;
   let upstreamOutput = false;
-  const deadline = Date.now() + (primary.retryBudgetMs ?? Math.max(primary.timeout ?? 120_000, 120_000));
+  const deadline = Date.now() + (primary.retryBudgetMs ?? Math.max(primary.timeout ?? 900_000, 900_000));
   let failure = new UpstreamError('No configured model is currently available.', 503);
   let effectiveModel = primary;
   const diagnostic = beginDiagnosticRequest({
@@ -338,11 +338,18 @@ export async function runCustomModelRequest(
           let url: URL;
           let headers: registry.ProviderHeaders;
           try {
+            const capabilities = detectModelCapabilities(model);
+            const configuredReasoning = hasConfiguredReasoning(model);
+            const fallbackOutput = configuredReasoning ? capabilities.maxOutputTokens : 4000;
             const outputBudget =
               model.maxOutputTokens ??
               Number(
                 originalBody.generationConfig?.maxOutputTokens ||
-                  (model.contextWindow ? Math.min(4000, Math.max(1, Math.floor(model.contextWindow / 4))) : 0),
+                  (model.contextWindow
+                    ? Math.min(fallbackOutput, Math.max(1, Math.floor(model.contextWindow / 4)))
+                    : configuredReasoning
+                      ? fallbackOutput
+                      : 0),
               );
             // The IDE can omit thought parts when replaying completed tool calls.
             // Recover only this conversation/provider's matching turn before budgeting.
@@ -357,9 +364,7 @@ export async function runCustomModelRequest(
             // Replayed thought parts sit on model turns and the guard only rewrites
             // user tool results, so the order here does not affect recovery.
             const guardedBody =
-              format === 'google'
-                ? prompted
-                : omitUnsupportedToolImages(prompted, detectModelCapabilities(model).supportsImages);
+              format === 'google' ? prompted : omitUnsupportedToolImages(prompted, capabilities.supportsImages);
             const body = trimContext(guardedBody, model.contextWindow, outputBudget);
             const effectiveModel = outputBudget ? { ...model, maxOutputTokens: outputBudget } : model;
             payload = applyRequestOptions(
@@ -431,12 +436,12 @@ export async function runCustomModelRequest(
               resolve,
             );
             request.once('error', reject);
-            request.setTimeout(model.idleTimeout ?? 30_000, () =>
+            request.setTimeout(model.idleTimeout ?? 120_000, () =>
               request?.destroy(new UpstreamError('Upstream idle timeout.', 504)),
             );
             totalTimer = setTimeout(
               () => request?.destroy(new UpstreamError('Upstream request timeout.', 504)),
-              Math.min(model.timeout ?? 120_000, remaining),
+              Math.min(model.timeout ?? 900_000, remaining),
             );
             signal.addEventListener('abort', abort, { once: true });
             request.end(JSON.stringify(payload));

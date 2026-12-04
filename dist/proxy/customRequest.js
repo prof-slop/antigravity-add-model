@@ -259,7 +259,7 @@ async function runCustomModelRequest(res, primary, originalBody, isStream, allMo
     res.once('close', onClose);
     let completed = false;
     let upstreamOutput = false;
-    const deadline = Date.now() + (primary.retryBudgetMs ?? Math.max(primary.timeout ?? 120000, 120000));
+    const deadline = Date.now() + (primary.retryBudgetMs ?? Math.max(primary.timeout ?? 900000, 900000));
     let failure = new UpstreamError('No configured model is currently available.', 503);
     let effectiveModel = primary;
     const diagnostic = (0, diagnostics_1.beginDiagnosticRequest)({
@@ -353,9 +353,16 @@ async function runCustomModelRequest(res, primary, originalBody, isStream, allMo
                     let url;
                     let headers;
                     try {
+                        const capabilities = (0, modelUtils_1.detectModelCapabilities)(model);
+                        const configuredReasoning = (0, modelUtils_1.hasConfiguredReasoning)(model);
+                        const fallbackOutput = configuredReasoning ? capabilities.maxOutputTokens : 4000;
                         const outputBudget = model.maxOutputTokens ??
                             Number(originalBody.generationConfig?.maxOutputTokens ||
-                                (model.contextWindow ? Math.min(4000, Math.max(1, Math.floor(model.contextWindow / 4))) : 0));
+                                (model.contextWindow
+                                    ? Math.min(fallbackOutput, Math.max(1, Math.floor(model.contextWindow / 4)))
+                                    : configuredReasoning
+                                        ? fallbackOutput
+                                        : 0));
                         // The IDE can omit thought parts when replaying completed tool calls.
                         // Recover only this conversation/provider's matching turn before budgeting.
                         const history = format === 'openai' ? reasoningReplay_1.reasoningReplayCache.restore(originalBody, model) : originalBody;
@@ -368,9 +375,7 @@ async function runCustomModelRequest(res, primary, originalBody, isStream, allMo
                         // so it keeps its bytes to stay identical to the pre-fix behaviour.
                         // Replayed thought parts sit on model turns and the guard only rewrites
                         // user tool results, so the order here does not affect recovery.
-                        const guardedBody = format === 'google'
-                            ? prompted
-                            : (0, images_1.omitUnsupportedToolImages)(prompted, (0, modelUtils_1.detectModelCapabilities)(model).supportsImages);
+                        const guardedBody = format === 'google' ? prompted : (0, images_1.omitUnsupportedToolImages)(prompted, capabilities.supportsImages);
                         const body = (0, requestOptions_1.trimContext)(guardedBody, model.contextWindow, outputBudget);
                         const effectiveModel = outputBudget ? { ...model, maxOutputTokens: outputBudget } : model;
                         payload = (0, requestOptions_1.applyRequestOptions)(registry.translateRequest(model.provider, body, externalName, format, stateKey), effectiveModel, format, isStream, compactionEffort);
@@ -425,8 +430,8 @@ async function runCustomModelRequest(res, primary, originalBody, isStream, allMo
                     const upstream = await new Promise((resolve, reject) => {
                         request = (url.protocol === 'https:' ? https : http).request(url, { method: 'POST', headers, rejectUnauthorized: !model.allowUnauthorized }, resolve);
                         request.once('error', reject);
-                        request.setTimeout(model.idleTimeout ?? 30000, () => request?.destroy(new UpstreamError('Upstream idle timeout.', 504)));
-                        totalTimer = setTimeout(() => request?.destroy(new UpstreamError('Upstream request timeout.', 504)), Math.min(model.timeout ?? 120000, remaining));
+                        request.setTimeout(model.idleTimeout ?? 120000, () => request?.destroy(new UpstreamError('Upstream idle timeout.', 504)));
+                        totalTimer = setTimeout(() => request?.destroy(new UpstreamError('Upstream request timeout.', 504)), Math.min(model.timeout ?? 900000, remaining));
                         signal.addEventListener('abort', abort, { once: true });
                         request.end(JSON.stringify(payload));
                     });

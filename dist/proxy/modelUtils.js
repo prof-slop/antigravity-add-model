@@ -8,6 +8,7 @@ exports.NATIVE_DEFAULT_CHECKPOINT_THRESHOLD = exports.COMPACTION_TOKEN_RESERVE =
 exports.nativeCheckpointConfig = nativeCheckpointConfig;
 exports.nativeModelExperiments = nativeModelExperiments;
 exports.nativeCatalogCapabilities = nativeCatalogCapabilities;
+exports.hasConfiguredReasoning = hasConfiguredReasoning;
 exports.detectModelCapabilities = detectModelCapabilities;
 exports.detectModelCapabilitiesByName = detectModelCapabilitiesByName;
 /** Extra room for the native checkpoint prompt and a final tool result. */
@@ -80,6 +81,10 @@ const IMAGE_SUPPORT_PATTERN = /gpt-4o|gpt-4-turbo|claude|gemini|vision|llava|qwe
 // Positive family matches avoid excluding vision models just because their name
 // also contains a provider's text-only model family (for example DeepSeek-VL2).
 const DEEPSEEK_IMAGE_PATTERN = /(?:^|[\s/])(?:deepseek[-_ ]?vl2?|janus(?:[-_ ]?pro)?|deepseek-flash|deepseek-v4\.1-flash)(?=$|[-_:/\s])/i;
+function hasConfiguredReasoning(m) {
+    return ((typeof m.reasoningEffort === 'string' && m.reasoningEffort !== '' && m.reasoningEffort !== 'none') ||
+        (typeof m.thinkingBudget === 'number' && m.thinkingBudget > 0));
+}
 /**
  * Detects model capabilities from a custom model config object.
  */
@@ -88,7 +93,8 @@ function detectModelCapabilities(m, includeDisplayName = true) {
     const extLower = (m.externalModelName || '').toLowerCase();
     const displayLower = includeDisplayName ? (m.displayName || '').toLowerCase() : '';
     const isThinking = m.supportsThinking ??
-        (m.provider === 'anthropic' ||
+        (hasConfiguredReasoning(m) ||
+            m.provider === 'anthropic' ||
             m.provider === 'openai' ||
             m.provider === 'openrouter' ||
             THINKING_PATTERN.test(nameLower) ||

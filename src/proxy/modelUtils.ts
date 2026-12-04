@@ -14,6 +14,8 @@ export interface CustomModelConfig {
   maxOutputTokens?: number;
   supportsVision?: boolean;
   supportsThinking?: boolean;
+  reasoningEffort?: string;
+  thinkingBudget?: number;
   compactionReasoningEffort?: string;
   compactionThresholdPercent?: number;
 }
@@ -115,6 +117,15 @@ const IMAGE_SUPPORT_PATTERN =
 const DEEPSEEK_IMAGE_PATTERN =
   /(?:^|[\s/])(?:deepseek[-_ ]?vl2?|janus(?:[-_ ]?pro)?|deepseek-flash|deepseek-v4\.1-flash)(?=$|[-_:/\s])/i;
 
+export function hasConfiguredReasoning(
+  m: Pick<CustomModelConfig, 'reasoningEffort' | 'thinkingBudget'>,
+): boolean {
+  return (
+    (typeof m.reasoningEffort === 'string' && m.reasoningEffort !== '' && m.reasoningEffort !== 'none') ||
+    (typeof m.thinkingBudget === 'number' && m.thinkingBudget > 0)
+  );
+}
+
 /**
  * Detects model capabilities from a custom model config object.
  */
@@ -125,7 +136,8 @@ export function detectModelCapabilities(m: CustomModelConfig, includeDisplayName
 
   const isThinking =
     m.supportsThinking ??
-    (m.provider === 'anthropic' ||
+    (hasConfiguredReasoning(m) ||
+      m.provider === 'anthropic' ||
       m.provider === 'openai' ||
       m.provider === 'openrouter' ||
       THINKING_PATTERN.test(nameLower) ||

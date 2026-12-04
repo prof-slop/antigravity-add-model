@@ -113,6 +113,51 @@ describe('detectModelCapabilities', () => {
         supportsThinking: true,
       }).isThinking,
     ).toBe(true);
+    expect(
+      detectModelCapabilities({
+        name: 'models/opencode-go/glm-5.4',
+        provider: 'opencode-go',
+        reasoningEffort: 'max',
+        supportsThinking: false,
+      }).isThinking,
+    ).toBe(false);
+  });
+
+  it('infers thinking and 32k output default from configured reasoningEffort or thinkingBudget', () => {
+    for (const effort of ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const) {
+      const result = detectModelCapabilities({
+        name: 'models/opencode-go/glm-5.4',
+        externalModelName: 'glm-5.4',
+        provider: 'opencode-go',
+        reasoningEffort: effort,
+      });
+      expect(result.isThinking).toBe(true);
+      expect(result.maxOutputTokens).toBe(32_768);
+    }
+
+    const budgeted = detectModelCapabilities({
+      name: 'models/custom/local-model',
+      provider: 'custom',
+      thinkingBudget: 4096,
+    });
+    expect(budgeted.isThinking).toBe(true);
+    expect(budgeted.maxOutputTokens).toBe(32_768);
+
+    const disabledEffort = detectModelCapabilities({
+      name: 'models/opencode-go/glm-5.4',
+      provider: 'opencode-go',
+      reasoningEffort: 'none',
+    });
+    expect(disabledEffort.isThinking).toBe(false);
+    expect(disabledEffort.maxOutputTokens).toBe(16_384);
+
+    const zeroBudget = detectModelCapabilities({
+      name: 'models/custom/local-model',
+      provider: 'custom',
+      thinkingBudget: 0,
+    });
+    expect(zeroBudget.isThinking).toBe(false);
+    expect(zeroBudget.maxOutputTokens).toBe(16_384);
   });
 
   it('detects anthropic models as claude regardless of name', () => {

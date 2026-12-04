@@ -1136,6 +1136,25 @@ describe('real upstream HTTP routing', () => {
     });
   });
 
+  it('uses thinking output budget instead of 4000 when a reasoningEffort model omits maxOutputTokens', async () => {
+    let captured: Record<string, unknown> | undefined;
+    const upstream = await serve(async (req, res) => {
+      captured = (await body(req)) as Record<string, unknown>;
+      res.end(JSON.stringify({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] }));
+    });
+    const url = await proxy([
+      model(upstream, {
+        provider: 'opencode-go',
+        apiFormat: 'openai',
+        externalModelName: 'glm-5.4',
+        reasoningEffort: 'max',
+      }),
+    ]);
+    await fetch(url);
+    expect(captured?.max_tokens).toBe(32768);
+    expect(captured?.reasoning_effort).toBe('max');
+  });
+
   it('decodes split UTF-8 Google SSE and retains Cloud Code envelopes only when requested', async () => {
     const upstream = await serve((_req, res) => {
       res.setHeader('Content-Type', 'text/event-stream');

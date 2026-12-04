@@ -21,6 +21,8 @@ const modelUtils_1 = require("../modelUtils");
 function mapContentParts(parts) {
     const content = [];
     for (const part of parts) {
+        if (part.thought)
+            continue;
         const image = (0, images_1.getImageSource)(part);
         if (image) {
             content.push({ type: 'image', source: image });
@@ -102,7 +104,7 @@ function mapGeminiToAnthropic(geminiBody, modelName, stateKey = modelName) {
                 if (hasFunctionCall && item.role === 'model') {
                     const contentBlocks = [];
                     for (const p of item.parts) {
-                        if (p.text)
+                        if (p.text && !p.thought)
                             contentBlocks.push({ type: 'text', text: p.text });
                         if (p.functionCall) {
                             const callId = p.functionCall.id || 'call_' + Math.random().toString(36).slice(2, 10);
@@ -258,6 +260,7 @@ function mapAnthropicToGemini(anthRes, modelName, toolSchemas) {
     };
 }
 // ─── STREAM CHUNK: Anthropic SSE → Gemini ─────────────────────────────────
+const streamStopReasons = new WeakMap();
 function mapAnthropicChunkToGemini(chunk, modelName, streamKey, toolSchemas) {
     const type = chunk.type;
     const streamId = streamKey || chunk.message?.id || 'anthropic_stream';
@@ -302,6 +305,8 @@ function mapAnthropicChunkToGemini(chunk, modelName, streamKey, toolSchemas) {
     }
     if (type === 'message_delta') {
         const delta = chunk.delta;
+        if (delta?.stop_reason)
+            streamStopReasons.set(context, delta.stop_reason);
         if (delta?.stop_reason === 'tool_use') {
             const parts = Object.values(context.toolCalls).map((tc) => {
                 let args = {};
@@ -334,8 +339,13 @@ function mapAnthropicChunkToGemini(chunk, modelName, streamKey, toolSchemas) {
         }
     }
     if (type === 'message_stop') {
+        const stopReason = streamStopReasons.get(context);
         shared_1.activeStreamContexts.delete(streamId);
-        return { content: { parts: [], role: 'model' }, finishReason: 'STOP', index: 0 };
+        return {
+            content: { parts: [], role: 'model' },
+            finishReason: stopReason === 'max_tokens' ? 'MAX_TOKENS' : 'STOP',
+            index: 0,
+        };
     }
     return null;
 }

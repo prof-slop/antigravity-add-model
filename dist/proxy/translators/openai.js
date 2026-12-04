@@ -361,7 +361,7 @@ function mapOpenAIToGemini(openAiRes, modelName, toolSchemas) {
         parts.push({ text: reasoning, thought: true });
     if (text)
         parts.push({ text });
-    const finishReason = choice?.finish_reason === 'stop' ? 'STOP' : 'OTHER';
+    const finishReason = choice?.finish_reason === 'stop' ? 'STOP' : choice?.finish_reason === 'length' ? 'MAX_TOKENS' : 'OTHER';
     return {
         candidates: [{ content: { parts, role: 'model' }, finishReason, index: 0 }],
         usageMetadata: {
@@ -434,6 +434,7 @@ function mapOpenAIChunkToGemini(chunk, modelName, streamKey, toolSchemas) {
             };
     }
     const completionParts = reasoning ? [{ text: reasoning, thought: true }] : [];
+    const geminiFinishReason = finishReason === 'length' ? 'MAX_TOKENS' : 'STOP';
     // A complete invoke can precede a fragmented parallel invoke. Keep both until
     // the provider finishes, including providers that finish DSML with tool_calls.
     if (completed && Object.keys(context.toolCalls).length === 0) {
@@ -450,7 +451,7 @@ function mapOpenAIChunkToGemini(chunk, modelName, streamKey, toolSchemas) {
                 });
             }
             shared_1.activeStreamContexts.delete(streamId);
-            return { content: { parts: completionParts, role: 'model' }, finishReason: 'STOP', index: 0 };
+            return { content: { parts: completionParts, role: 'model' }, finishReason: geminiFinishReason, index: 0 };
         }
     }
     if (completed) {
@@ -488,10 +489,14 @@ function mapOpenAIChunkToGemini(chunk, modelName, streamKey, toolSchemas) {
                 return { functionCall: { name: translated.name, args: translated.args, id: tc.id } };
             });
             shared_1.activeStreamContexts.delete(streamId);
-            return { content: { parts: [...completionParts, ...parts], role: 'model' }, finishReason: 'STOP', index: 0 };
+            return {
+                content: { parts: [...completionParts, ...parts], role: 'model' },
+                finishReason: geminiFinishReason,
+                index: 0,
+            };
         }
         shared_1.activeStreamContexts.delete(streamId);
-        return { content: { parts: completionParts, role: 'model' }, finishReason: 'STOP', index: 0 };
+        return { content: { parts: completionParts, role: 'model' }, finishReason: geminiFinishReason, index: 0 };
     }
     // Only emit tool calls when finishReason signals completion (args are fully accumulated)
     if (finishReason === 'tool_calls') {

@@ -165,6 +165,7 @@ interface GeminiUsageMetadata {
 function mapContentParts(parts: GeminiPart[]): AnthropicContentBlock[] {
   const content: AnthropicContentBlock[] = [];
   for (const part of parts) {
+    if (part.thought) continue;
     const image = getImageSource(part);
     if (image) {
       content.push({ type: 'image', source: image });
@@ -247,7 +248,7 @@ export function mapGeminiToAnthropic(
         if (hasFunctionCall && item.role === 'model') {
           const contentBlocks: AnthropicContentBlock[] = [];
           for (const p of item.parts) {
-            if (p.text) contentBlocks.push({ type: 'text', text: p.text });
+            if (p.text && !p.thought) contentBlocks.push({ type: 'text', text: p.text });
             if (p.functionCall) {
               const callId = p.functionCall.id || 'call_' + Math.random().toString(36).slice(2, 10);
               const ids = historyCallIds.get(p.functionCall.name) || [];
@@ -411,6 +412,8 @@ export function mapAnthropicToGemini(
 
 // ─── STREAM CHUNK: Anthropic SSE → Gemini ─────────────────────────────────
 
+const streamStopReasons = new WeakMap<StreamContext, string>();
+
 export function mapAnthropicChunkToGemini(
   chunk: AnthropicResponse,
   modelName: string,
@@ -462,6 +465,7 @@ export function mapAnthropicChunkToGemini(
 
   if (type === 'message_delta') {
     const delta = chunk.delta;
+    if (delta?.stop_reason) streamStopReasons.set(context, delta.stop_reason);
     if (delta?.stop_reason === 'tool_use') {
       const parts: GeminiPart[] = Object.values(context.toolCalls).map((tc) => {
         let args: ToolCallArgs = {};
@@ -494,8 +498,13 @@ export function mapAnthropicChunkToGemini(
   }
 
   if (type === 'message_stop') {
+    const stopReason = streamStopReasons.get(context);
     activeStreamContexts.delete(streamId);
-    return { content: { parts: [], role: 'model' }, finishReason: 'STOP', index: 0 };
+    return {
+      content: { parts: [], role: 'model' },
+      finishReason: stopReason === 'max_tokens' ? 'MAX_TOKENS' : 'STOP',
+      index: 0,
+    };
   }
 
   return null;
