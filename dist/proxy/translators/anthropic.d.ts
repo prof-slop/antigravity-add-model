@@ -54,8 +54,16 @@ interface GeminiRequestBody {
     };
     contents?: GeminiContent[];
     tools?: GeminiTool[];
+    toolConfig?: {
+        functionCallingConfig?: {
+            mode?: string;
+            allowedFunctionNames?: string[];
+        };
+    };
     generationConfig?: {
         temperature?: number;
+        topP?: number;
+        stopSequences?: string[];
         maxOutputTokens?: number;
     };
 }
@@ -81,7 +89,15 @@ interface AnthropicRequestBody {
     system?: string;
     max_tokens: number;
     temperature?: number;
+    top_p?: number;
+    stop_sequences?: string[];
     tools?: AnthropicTool[];
+    tool_choice?: {
+        type: 'auto' | 'any' | 'none';
+    } | {
+        type: 'tool';
+        name: string;
+    };
 }
 interface AnthropicResponse {
     content?: AnthropicContentBlock[];

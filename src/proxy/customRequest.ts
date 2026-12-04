@@ -79,6 +79,72 @@ function clearRequestState(key: string): void {
   modelToolCallIds.delete(key);
   for (const timestamps of Object.values(stateTimestamps)) timestamps.delete(key);
 }
+interface StreamUsageMetadata {
+  promptTokenCount?: number;
+  candidatesTokenCount?: number;
+  totalTokenCount?: number;
+  cachedContentTokenCount?: number;
+}
+
+const tokenCount = (value: unknown): number | undefined =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+
+function mergeStreamUsage(
+  chunk: Record<string, unknown>,
+  format: 'openai' | 'anthropic' | 'google',
+  current: StreamUsageMetadata,
+): boolean {
+  let updated = false;
+  const setMax = (key: keyof StreamUsageMetadata, value: unknown) => {
+    const n = tokenCount(value);
+    if (n !== undefined && (current[key] === undefined || n > current[key]!)) {
+      current[key] = n;
+      updated = true;
+    }
+  };
+  if (format === 'openai') {
+    const u = chunk.usage as Record<string, unknown> | undefined;
+    if (u && typeof u === 'object') {
+      setMax('promptTokenCount', u.prompt_tokens);
+      setMax('candidatesTokenCount', u.completion_tokens);
+      const total =
+        tokenCount(u.total_tokens) ??
+        (current.promptTokenCount !== undefined || current.candidatesTokenCount !== undefined
+          ? (current.promptTokenCount ?? 0) + (current.candidatesTokenCount ?? 0)
+          : undefined);
+      setMax('totalTokenCount', total);
+      const details = u.prompt_tokens_details as Record<string, unknown> | undefined;
+      if (details && typeof details === 'object') setMax('cachedContentTokenCount', details.cached_tokens);
+    }
+  } else if (format === 'anthropic') {
+    const msg = chunk.message as { usage?: Record<string, unknown> } | undefined;
+    const u = (chunk.usage || msg?.usage) as Record<string, unknown> | undefined;
+    if (u && typeof u === 'object') {
+      const uncached = tokenCount(u.input_tokens);
+      if (uncached !== undefined) {
+        setMax(
+          'promptTokenCount',
+          uncached + (tokenCount(u.cache_read_input_tokens) ?? 0) + (tokenCount(u.cache_creation_input_tokens) ?? 0),
+        );
+      }
+      setMax('candidatesTokenCount', u.output_tokens);
+      setMax('cachedContentTokenCount', u.cache_read_input_tokens);
+      if (current.promptTokenCount !== undefined || current.candidatesTokenCount !== undefined) {
+        setMax('totalTokenCount', (current.promptTokenCount ?? 0) + (current.candidatesTokenCount ?? 0));
+      }
+    }
+  } else {
+    const u = chunk.usageMetadata as Record<string, unknown> | undefined;
+    if (u && typeof u === 'object') {
+      setMax('promptTokenCount', u.promptTokenCount);
+      setMax('candidatesTokenCount', u.candidatesTokenCount);
+      setMax('totalTokenCount', u.totalTokenCount);
+      setMax('cachedContentTokenCount', u.cachedContentTokenCount);
+    }
+  }
+  return updated;
+}
+
 function envelope(value: unknown, cloud: boolean): unknown {
   return cloud ? { response: value, traceId: '', metadata: {} } : value;
 }
@@ -253,7 +319,7 @@ export async function runCustomModelRequest(
     kind,
   });
 
-  const writeCandidate = (candidate: unknown) => {
+  const writeCandidate = (candidate: unknown, usageMetadata?: StreamUsageMetadata) => {
     if (signal.aborted || res.destroyed) throw new Error('Cancelled');
     prepared.context.modelName = effectiveModel.name;
     const routed = subagentRouting.rewriteCandidate(candidate, prepared.context, resolveSubagent);
@@ -263,7 +329,15 @@ export async function runCustomModelRequest(
         'Cache-Control': 'no-cache',
         'X-Accel-Buffering': 'no',
       });
-    res.write(`data: ${JSON.stringify(envelope({ candidates: [routed] }, cloudEnvelope))}\n\n`);
+    const body =
+      usageMetadata && Object.keys(usageMetadata).length
+        ? { candidates: [routed], usageMetadata }
+        : { candidates: [routed] };
+    res.write(`data: ${JSON.stringify(envelope(body, cloudEnvelope))}\n\n`);
+  };
+  const writeUsage = (usageMetadata: StreamUsageMetadata) => {
+    if (signal.aborted || res.destroyed || !res.headersSent || !Object.keys(usageMetadata).length) return;
+    res.write(`data: ${JSON.stringify(envelope({ usageMetadata }, cloudEnvelope))}\n\n`);
   };
 
   try {
@@ -488,6 +562,8 @@ export async function runCustomModelRequest(
             let emitted = false;
             let finalReason = false;
             let terminal = false;
+            const streamUsage: StreamUsageMetadata = {};
+            let usageDirty = false;
             const event = () => {
               const data = dataLines.join('\n');
               dataLines = [];
@@ -509,6 +585,7 @@ export async function runCustomModelRequest(
               if (chunk.error || chunk.type === 'error') throw new UpstreamError('Upstream reported a stream error.');
               if (cloudCode && chunk.response) chunk = chunk.response;
               diagnostic.observe(chunk, format);
+              if (mergeStreamUsage(chunk, format, streamUsage)) usageDirty = true;
               const delta = chunk.choices?.[0]?.delta;
               if (
                 delta?.content ||
@@ -561,7 +638,14 @@ export async function runCustomModelRequest(
                 if (mapped.content?.parts?.length) emitted = true;
                 if (mapped.finishReason && mapped.finishReason !== 'OTHER') finalReason = true;
                 // A role-only or empty completion must not commit headers and prevent fallback.
-                if (emitted) writeCandidate(mapped);
+                if (emitted) {
+                  const attachUsage = usageDirty && (finalReason || format === 'google');
+                  writeCandidate(mapped, attachUsage ? { ...streamUsage } : undefined);
+                  if (attachUsage) usageDirty = false;
+                }
+              } else if (emitted && finalReason && usageDirty) {
+                writeUsage({ ...streamUsage });
+                usageDirty = false;
               }
             };
             const drain = () => {
@@ -587,7 +671,16 @@ export async function runCustomModelRequest(
             event();
             if (!emitted) throw new UpstreamError('Upstream returned an empty stream.');
             if (!terminal) throw new UpstreamError('Upstream stream ended before completion.', 502, false);
-            if (!finalReason) writeCandidate({ content: { parts: [], role: 'model' }, finishReason: 'STOP', index: 0 });
+            if (!finalReason) {
+              writeCandidate(
+                { content: { parts: [], role: 'model' }, finishReason: 'STOP', index: 0 },
+                usageDirty ? { ...streamUsage } : undefined,
+              );
+              usageDirty = false;
+            } else if (usageDirty) {
+              writeUsage({ ...streamUsage });
+              usageDirty = false;
+            }
           } else {
             let size = 0;
             const chunks: Buffer[] = [];

@@ -212,6 +212,92 @@ function trimContext(body, contextWindow, maxOutputTokens = 0) {
         throw new Error('The latest turn, system instructions and tools exceed the configured contextWindow.');
     return result;
 }
+const OPENAI_STREAM_USAGE_PROVIDERS = new Set([
+    'openai',
+    'openrouter',
+    'opencode',
+    'opencode-go',
+    'zen',
+    'deepseek',
+    'together',
+    'fireworks',
+    'groq',
+    'dashscope',
+    'siliconflow',
+    'novita',
+    'xai',
+    'cerebras',
+    'sambanova',
+    'kimi',
+    'nvidia',
+]);
+function supportsOpenAIStreamUsage(model) {
+    if (OPENAI_STREAM_USAGE_PROVIDERS.has(model.provider))
+        return true;
+    try {
+        const host = new URL(model.apiUrl).hostname.toLowerCase();
+        return (host === 'api.openai.com' ||
+            host === 'openrouter.ai' ||
+            host === 'opencode.ai' ||
+            host === 'api.deepseek.com');
+    }
+    catch {
+        return false;
+    }
+}
+function supportsAnthropicPromptCaching(model) {
+    if (['anthropic', 'minimax', 'zai'].includes(model.provider))
+        return true;
+    try {
+        const host = new URL(model.apiUrl).hostname.toLowerCase();
+        return (host === 'api.anthropic.com' ||
+            host === 'api.z.ai' ||
+            host === 'api.minimax.io' ||
+            host === 'openrouter.ai');
+    }
+    catch {
+        return false;
+    }
+}
+function applyAnthropicPromptCaching(result) {
+    const ephemeral = { type: 'ephemeral' };
+    if (typeof result.system === 'string' && result.system.length >= 1024) {
+        result.system = [{ type: 'text', text: result.system, cache_control: ephemeral }];
+    }
+    if (Array.isArray(result.tools) && result.tools.length > 0) {
+        const last = result.tools[result.tools.length - 1];
+        if (last && typeof last === 'object' && !Array.isArray(last) && !('cache_control' in last)) {
+            result.tools = [...result.tools.slice(0, -1), { ...last, cache_control: ephemeral }];
+        }
+    }
+    if (Array.isArray(result.messages) && result.messages.length >= 2) {
+        for (let i = result.messages.length - 1; i >= 0; i--) {
+            const msg = result.messages[i];
+            if (!msg || msg.role !== 'user')
+                continue;
+            if (typeof msg.content === 'string' && msg.content.length > 0) {
+                const next = [...result.messages];
+                next[i] = { ...msg, content: [{ type: 'text', text: msg.content, cache_control: ephemeral }] };
+                result.messages = next;
+            }
+            else if (Array.isArray(msg.content) && msg.content.length > 0) {
+                const lastBlock = msg.content[msg.content.length - 1];
+                if (lastBlock && typeof lastBlock === 'object' && !Array.isArray(lastBlock) && !('cache_control' in lastBlock)) {
+                    const next = [...result.messages];
+                    next[i] = {
+                        ...msg,
+                        content: [
+                            ...msg.content.slice(0, -1),
+                            { ...lastBlock, cache_control: ephemeral },
+                        ],
+                    };
+                    result.messages = next;
+                }
+            }
+            break;
+        }
+    }
+}
 function applyRequestOptions(payload, model, format, stream, compactionEffort) {
     const result = { ...payload };
     const reserved = new Set(['model', 'messages', 'contents', 'system', 'systemInstruction', 'tools', 'stream']);
@@ -231,6 +317,13 @@ function applyRequestOptions(payload, model, format, stream, compactionEffort) {
     }
     else {
         result.stream = stream;
+        if (format === 'openai' &&
+            stream &&
+            Array.isArray(result.messages) &&
+            result.stream_options === undefined &&
+            supportsOpenAIStreamUsage(model)) {
+            result.stream_options = { include_usage: true };
+        }
         if (model.maxOutputTokens !== undefined) {
             if (format === 'openai' && result.max_completion_tokens !== undefined)
                 result.max_completion_tokens = model.maxOutputTokens;
@@ -248,7 +341,12 @@ function applyRequestOptions(payload, model, format, stream, compactionEffort) {
                 }
                 result.thinking = { type: 'enabled', budget_tokens: model.thinkingBudget };
                 delete result.temperature;
+                delete result.top_p;
+                delete result.top_k;
             }
+        }
+        if (format === 'anthropic' && supportsAnthropicPromptCaching(model)) {
+            applyAnthropicPromptCaching(result);
         }
     }
     if (compactionEffort !== undefined)

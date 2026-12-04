@@ -231,6 +231,42 @@ describe('mapGeminiToAnthropic', () => {
     expect(result.max_tokens).toBe(16000);
   });
 
+  it('forwards stopSequences, non-conflicting topP, and toolConfig to Anthropic payload', () => {
+    const tools = [{ functionDeclarations: [{ name: 'lookup', description: 'Lookup', parameters: { type: 'OBJECT' } }] }];
+    const withTopP = mapGeminiToAnthropic(
+      {
+        contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+        tools,
+        generationConfig: { topP: 0.9, stopSequences: ['DONE'] },
+        toolConfig: { functionCallingConfig: { mode: 'ANY', allowedFunctionNames: ['lookup'] } },
+      },
+      'claude-3-5-sonnet-latest',
+    );
+    expect(withTopP.top_p).toBe(0.9);
+    expect(withTopP.stop_sequences).toEqual(['DONE']);
+    expect(withTopP.tool_choice).toEqual({ type: 'tool', name: 'lookup' });
+
+    // Avoid sending both temperature and top_p (rejected by Claude 4.x)
+    const withBoth = mapGeminiToAnthropic(
+      {
+        contents: [],
+        tools,
+        generationConfig: { temperature: 0.4, topP: 0.9 },
+        toolConfig: { functionCallingConfig: { mode: 'ANY' } },
+      },
+      'claude-3-5-sonnet-latest',
+    );
+    expect(withBoth.temperature).toBe(0.4);
+    expect(withBoth.top_p).toBeUndefined();
+    expect(withBoth.tool_choice).toEqual({ type: 'any' });
+
+    const withNone = mapGeminiToAnthropic(
+      { contents: [], tools, toolConfig: { functionCallingConfig: { mode: 'NONE' } } },
+      'claude-3-5-sonnet-latest',
+    );
+    expect(withNone.tool_choice).toEqual({ type: 'none' });
+  });
+
   it('strips thought parts from assistant text and tool-call history turns', () => {
     const body = {
       contents: [

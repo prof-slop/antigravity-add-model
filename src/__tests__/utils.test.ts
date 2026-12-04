@@ -179,6 +179,30 @@ describe('normalizeToolSchema', () => {
     });
     expect(normalizeToolSchema({ [keyword]: false })).toEqual({ [keyword]: false });
   });
+
+  it('converts Gemini nullable flags to JSON Schema union types and strips propertyOrdering', () => {
+    const schema = {
+      type: 'OBJECT',
+      propertyOrdering: ['path', 'encoding'],
+      properties: {
+        path: { type: 'STRING', nullable: false },
+        encoding: { type: 'STRING', nullable: true },
+        tags: { type: 'ARRAY', nullable: true, items: { type: 'STRING', nullable: true } },
+      },
+      required: ['path'],
+    };
+    const original = structuredClone(schema);
+    expect(normalizeToolSchema(schema)).toEqual({
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+        encoding: { type: ['string', 'null'] },
+        tags: { type: ['array', 'null'], items: { type: ['string', 'null'] } },
+      },
+      required: ['path'],
+    });
+    expect(schema).toEqual(original);
+  });
 });
 
 // ─── normalizeToolArgs ─────────────────────────────────────────────────────

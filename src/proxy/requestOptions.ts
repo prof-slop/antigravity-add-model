@@ -232,6 +232,94 @@ export function trimContext(body: GeminiBody, contextWindow?: number, maxOutputT
   return result;
 }
 
+const OPENAI_STREAM_USAGE_PROVIDERS = new Set([
+  'openai',
+  'openrouter',
+  'opencode',
+  'opencode-go',
+  'zen',
+  'deepseek',
+  'together',
+  'fireworks',
+  'groq',
+  'dashscope',
+  'siliconflow',
+  'novita',
+  'xai',
+  'cerebras',
+  'sambanova',
+  'kimi',
+  'nvidia',
+]);
+
+function supportsOpenAIStreamUsage(model: CustomModel): boolean {
+  if (OPENAI_STREAM_USAGE_PROVIDERS.has(model.provider)) return true;
+  try {
+    const host = new URL(model.apiUrl).hostname.toLowerCase();
+    return (
+      host === 'api.openai.com' ||
+      host === 'openrouter.ai' ||
+      host === 'opencode.ai' ||
+      host === 'api.deepseek.com'
+    );
+  } catch {
+    return false;
+  }
+}
+
+function supportsAnthropicPromptCaching(model: CustomModel): boolean {
+  if (['anthropic', 'minimax', 'zai'].includes(model.provider)) return true;
+  try {
+    const host = new URL(model.apiUrl).hostname.toLowerCase();
+    return (
+      host === 'api.anthropic.com' ||
+      host === 'api.z.ai' ||
+      host === 'api.minimax.io' ||
+      host === 'openrouter.ai'
+    );
+  } catch {
+    return false;
+  }
+}
+
+function applyAnthropicPromptCaching(result: Record<string, unknown>): void {
+  const ephemeral = { type: 'ephemeral' };
+  if (typeof result.system === 'string' && result.system.length >= 1024) {
+    result.system = [{ type: 'text', text: result.system, cache_control: ephemeral }];
+  }
+  if (Array.isArray(result.tools) && result.tools.length > 0) {
+    const last = result.tools[result.tools.length - 1];
+    if (last && typeof last === 'object' && !Array.isArray(last) && !('cache_control' in last)) {
+      result.tools = [...result.tools.slice(0, -1), { ...(last as Record<string, unknown>), cache_control: ephemeral }];
+    }
+  }
+  if (Array.isArray(result.messages) && result.messages.length >= 2) {
+    for (let i = result.messages.length - 1; i >= 0; i--) {
+      const msg = result.messages[i] as { role?: unknown; content?: unknown } | undefined;
+      if (!msg || msg.role !== 'user') continue;
+      if (typeof msg.content === 'string' && msg.content.length > 0) {
+        const next = [...result.messages];
+        next[i] = { ...msg, content: [{ type: 'text', text: msg.content, cache_control: ephemeral }] };
+        result.messages = next;
+      } else if (Array.isArray(msg.content) && msg.content.length > 0) {
+        const lastBlock = msg.content[msg.content.length - 1];
+        if (lastBlock && typeof lastBlock === 'object' && !Array.isArray(lastBlock) && !('cache_control' in lastBlock)) {
+          const next = [...result.messages];
+          next[i] = {
+            ...msg,
+            content: [
+              ...msg.content.slice(0, -1),
+              { ...(lastBlock as Record<string, unknown>), cache_control: ephemeral },
+            ],
+          };
+          result.messages = next;
+        }
+      }
+      break;
+    }
+  }
+}
+
 export function applyRequestOptions(
   payload: Record<string, unknown>,
   model: CustomModel,
@@ -254,6 +342,15 @@ export function applyRequestOptions(
     result.generationConfig = generation;
   } else {
     result.stream = stream;
+    if (
+      format === 'openai' &&
+      stream &&
+      Array.isArray(result.messages) &&
+      result.stream_options === undefined &&
+      supportsOpenAIStreamUsage(model)
+    ) {
+      result.stream_options = { include_usage: true };
+    }
     if (model.maxOutputTokens !== undefined) {
       if (format === 'openai' && result.max_completion_tokens !== undefined)
         result.max_completion_tokens = model.maxOutputTokens;
@@ -269,7 +366,12 @@ export function applyRequestOptions(
         }
         result.thinking = { type: 'enabled', budget_tokens: model.thinkingBudget };
         delete result.temperature;
+        delete result.top_p;
+        delete result.top_k;
       }
+    }
+    if (format === 'anthropic' && supportsAnthropicPromptCaching(model)) {
+      applyAnthropicPromptCaching(result);
     }
   }
   if (compactionEffort !== undefined) applyCompactionEffort(result, model, format, compactionEffort);

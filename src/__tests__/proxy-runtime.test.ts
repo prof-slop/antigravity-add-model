@@ -1155,6 +1155,77 @@ describe('real upstream HTTP routing', () => {
     expect(captured?.reasoning_effort).toBe('max');
   });
 
+  it('requests OpenAI stream usage on supported providers and forwards streaming usageMetadata across formats', async () => {
+    let openaiReq: Record<string, unknown> | undefined;
+    const openaiUpstream = await serve(async (req, res) => {
+      openaiReq = (await body(req)) as Record<string, unknown>;
+      res.setHeader('Content-Type', 'text/event-stream');
+      sse(res, { choices: [{ delta: { content: 'hi' }, finish_reason: null }] });
+      sse(res, { choices: [{ delta: {}, finish_reason: 'stop' }] });
+      sse(res, {
+        choices: [],
+        usage: { prompt_tokens: 120, completion_tokens: 45, total_tokens: 165, prompt_tokens_details: { cached_tokens: 80 } },
+      });
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+    const openaiUrl = await proxy(
+      [model(openaiUpstream, { provider: 'opencode-go', apiFormat: 'openai', externalModelName: 'glm-5.4' })],
+      true,
+    );
+    const parseSse = (text: string) =>
+      text
+        .split('\n')
+        .filter((line) => line.startsWith('data: '))
+        .map((line) => JSON.parse(line.slice(6)));
+
+    const openaiText = await (await fetch(openaiUrl)).text();
+    expect(openaiReq?.stream_options).toEqual({ include_usage: true });
+    expect(parseSse(openaiText).find((event) => event.usageMetadata)?.usageMetadata).toEqual({
+      promptTokenCount: 120,
+      candidatesTokenCount: 45,
+      totalTokenCount: 165,
+      cachedContentTokenCount: 80,
+    });
+
+    const anthUpstream = await serve((_req, res) => {
+      res.setHeader('Content-Type', 'text/event-stream');
+      sse(res, {
+        type: 'message_start',
+        message: { id: 'msg_1', usage: { input_tokens: 100, cache_read_input_tokens: 50, cache_creation_input_tokens: 20 } },
+      });
+      sse(res, { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'hello' } });
+      sse(res, { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 30 } });
+      sse(res, { type: 'message_stop' });
+      res.end();
+    });
+    const anthUrl = await proxy([model(anthUpstream, { provider: 'anthropic', apiFormat: 'anthropic' })], true);
+    const anthText = await (await fetch(anthUrl)).text();
+    expect(parseSse(anthText).find((event) => event.usageMetadata)?.usageMetadata).toEqual({
+      promptTokenCount: 170,
+      candidatesTokenCount: 30,
+      totalTokenCount: 200,
+      cachedContentTokenCount: 50,
+    });
+
+    const googleUpstream = await serve((_req, res) => {
+      res.setHeader('Content-Type', 'text/event-stream');
+      sse(res, {
+        candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+        usageMetadata: { promptTokenCount: 40, candidatesTokenCount: 10, totalTokenCount: 50, cachedContentTokenCount: 15 },
+      });
+      res.end();
+    });
+    const googleUrl = await proxy([model(`${googleUpstream}/v1beta`, { provider: 'google' })], true);
+    const googleText = await (await fetch(googleUrl)).text();
+    expect(parseSse(googleText).find((event) => event.usageMetadata)?.usageMetadata).toEqual({
+      promptTokenCount: 40,
+      candidatesTokenCount: 10,
+      totalTokenCount: 50,
+      cachedContentTokenCount: 15,
+    });
+  });
+
   it('decodes split UTF-8 Google SSE and retains Cloud Code envelopes only when requested', async () => {
     const upstream = await serve((_req, res) => {
       res.setHeader('Content-Type', 'text/event-stream');
@@ -1654,11 +1725,53 @@ describe('provider and configuration contracts', () => {
       reasoning_effort: 'high',
       stream: true,
     });
-    expect(applyRequestOptions({ max_tokens: 4000, temperature: 0.5 }, base, 'anthropic', false)).toEqual({
+    expect(applyRequestOptions({ max_tokens: 4000, temperature: 0.5, top_p: 0.9, top_k: 40 }, base, 'anthropic', false)).toEqual({
       max_tokens: 8192,
       stream: false,
       thinking: { type: 'enabled', budget_tokens: 2048 },
     });
+
+    const longSystem = 'S'.repeat(1200);
+    const cacheablePayload = {
+      model: 'claude-sonnet-4',
+      max_tokens: 4096,
+      system: longSystem,
+      tools: [
+        { name: 'a', description: 'A', input_schema: { type: 'object', properties: {} } },
+        { name: 'b', description: 'B', input_schema: { type: 'object', properties: {} } },
+      ],
+      messages: [
+        { role: 'user', content: 'first' },
+        { role: 'assistant', content: 'reply' },
+        { role: 'user', content: 'second' },
+      ],
+    };
+    const originalCacheable = structuredClone(cacheablePayload);
+    const cached = applyRequestOptions(
+      cacheablePayload,
+      model('https://api.anthropic.com/v1/messages', { provider: 'anthropic' }),
+      'anthropic',
+      true,
+    );
+    expect(cached.system).toEqual([{ type: 'text', text: longSystem, cache_control: { type: 'ephemeral' } }]);
+    expect((cached.tools as Record<string, unknown>[])[1]).toMatchObject({
+      name: 'b',
+      cache_control: { type: 'ephemeral' },
+    });
+    expect((cached.messages as Record<string, unknown>[])[2]).toEqual({
+      role: 'user',
+      content: [{ type: 'text', text: 'second', cache_control: { type: 'ephemeral' } }],
+    });
+    expect(cacheablePayload).toEqual(originalCacheable);
+
+    const localAnth = applyRequestOptions(
+      cacheablePayload,
+      model('http://localhost:8080/v1/messages', { provider: 'llamacpp', apiFormat: 'anthropic' }),
+      'anthropic',
+      true,
+    );
+    expect(localAnth.system).toBe(longSystem);
+    expect((localAnth.tools as Record<string, unknown>[])[1]).not.toHaveProperty('cache_control');
     expect(() => applyRequestOptions({}, { ...base, extraBody: { messages: [] } }, 'openai', false)).toThrow(
       /cannot override/,
     );

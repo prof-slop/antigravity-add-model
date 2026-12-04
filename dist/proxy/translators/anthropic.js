@@ -189,17 +189,38 @@ function mapGeminiToAnthropic(geminiBody, modelName, stateKey = modelName) {
         system,
         max_tokens: geminiBody.generationConfig?.maxOutputTokens ?? 16000,
     };
-    // Claude thinking models don't support temperature (centralized detection)
+    // Claude thinking models don't support temperature/top_p, and Claude 4.x rejects setting both.
     const { isThinkingModel } = (0, modelUtils_1.detectModelCapabilitiesByName)(modelName);
     if (!isThinkingModel) {
         const temp = geminiBody.generationConfig?.temperature;
+        const topP = geminiBody.generationConfig?.topP;
         if (temp !== undefined && temp !== null)
             result.temperature = temp;
+        else if (topP !== undefined && topP !== null)
+            result.top_p = topP;
     }
+    const stopSequences = Array.isArray(geminiBody.generationConfig?.stopSequences)
+        ? geminiBody.generationConfig.stopSequences.filter((s) => typeof s === 'string' && s.length > 0)
+        : [];
+    if (stopSequences.length > 0)
+        result.stop_sequences = stopSequences;
     if (geminiBody.tools && Array.isArray(geminiBody.tools)) {
         const anthTools = mapGeminiToolsToAnthropic(geminiBody.tools);
-        if (anthTools.length > 0)
+        if (anthTools.length > 0) {
             result.tools = anthTools;
+            const fcConfig = geminiBody.toolConfig?.functionCallingConfig;
+            const mode = typeof fcConfig?.mode === 'string' ? fcConfig.mode.toUpperCase() : undefined;
+            if (mode === 'AUTO')
+                result.tool_choice = { type: 'auto' };
+            else if (mode === 'NONE')
+                result.tool_choice = { type: 'none' };
+            else if (mode === 'ANY') {
+                const allowed = Array.isArray(fcConfig?.allowedFunctionNames)
+                    ? fcConfig.allowedFunctionNames.filter((n) => typeof n === 'string' && n.length > 0)
+                    : [];
+                result.tool_choice = allowed.length === 1 ? { type: 'tool', name: allowed[0] } : { type: 'any' };
+            }
+        }
     }
     return result;
 }

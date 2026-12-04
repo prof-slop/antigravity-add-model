@@ -56,8 +56,16 @@ interface GeminiRequestBody {
     };
     contents?: GeminiContent[];
     tools?: GeminiTool[];
+    toolConfig?: {
+        functionCallingConfig?: {
+            mode?: string;
+            allowedFunctionNames?: string[];
+        };
+    };
     generationConfig?: {
         temperature?: number;
+        topP?: number;
+        stopSequences?: string[];
         maxOutputTokens?: number;
     };
 }
@@ -89,9 +97,17 @@ interface OpenAIRequestBody {
     model: string;
     messages: OpenAIMessage[];
     temperature?: number;
+    top_p?: number;
+    stop?: string[];
     max_tokens?: number;
     max_completion_tokens?: number;
     tools?: OpenAITool[];
+    tool_choice?: 'auto' | 'none' | 'required' | {
+        type: 'function';
+        function: {
+            name: string;
+        };
+    };
     stream?: boolean;
 }
 interface OpenAIResponse {

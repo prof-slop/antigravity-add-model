@@ -86,8 +86,16 @@ interface GeminiRequestBody {
   systemInstruction?: { parts: GeminiPart[] };
   contents?: GeminiContent[];
   tools?: GeminiTool[];
+  toolConfig?: {
+    functionCallingConfig?: {
+      mode?: string;
+      allowedFunctionNames?: string[];
+    };
+  };
   generationConfig?: {
     temperature?: number;
+    topP?: number;
+    stopSequences?: string[];
     maxOutputTokens?: number;
   };
 }
@@ -117,7 +125,10 @@ interface AnthropicRequestBody {
   system?: string;
   max_tokens: number;
   temperature?: number;
+  top_p?: number;
+  stop_sequences?: string[];
   tools?: AnthropicTool[];
+  tool_choice?: { type: 'auto' | 'any' | 'none' } | { type: 'tool'; name: string };
 }
 
 interface AnthropicResponse {
@@ -328,16 +339,35 @@ export function mapGeminiToAnthropic(
     max_tokens: geminiBody.generationConfig?.maxOutputTokens ?? 16000,
   };
 
-  // Claude thinking models don't support temperature (centralized detection)
+  // Claude thinking models don't support temperature/top_p, and Claude 4.x rejects setting both.
   const { isThinkingModel } = detectModelCapabilitiesByName(modelName);
   if (!isThinkingModel) {
     const temp = geminiBody.generationConfig?.temperature;
+    const topP = geminiBody.generationConfig?.topP;
     if (temp !== undefined && temp !== null) result.temperature = temp;
+    else if (topP !== undefined && topP !== null) result.top_p = topP;
   }
+
+  const stopSequences = Array.isArray(geminiBody.generationConfig?.stopSequences)
+    ? geminiBody.generationConfig.stopSequences.filter((s): s is string => typeof s === 'string' && s.length > 0)
+    : [];
+  if (stopSequences.length > 0) result.stop_sequences = stopSequences;
 
   if (geminiBody.tools && Array.isArray(geminiBody.tools)) {
     const anthTools = mapGeminiToolsToAnthropic(geminiBody.tools);
-    if (anthTools.length > 0) result.tools = anthTools;
+    if (anthTools.length > 0) {
+      result.tools = anthTools;
+      const fcConfig = geminiBody.toolConfig?.functionCallingConfig;
+      const mode = typeof fcConfig?.mode === 'string' ? fcConfig.mode.toUpperCase() : undefined;
+      if (mode === 'AUTO') result.tool_choice = { type: 'auto' };
+      else if (mode === 'NONE') result.tool_choice = { type: 'none' };
+      else if (mode === 'ANY') {
+        const allowed = Array.isArray(fcConfig?.allowedFunctionNames)
+          ? fcConfig.allowedFunctionNames.filter((n): n is string => typeof n === 'string' && n.length > 0)
+          : [];
+        result.tool_choice = allowed.length === 1 ? { type: 'tool', name: allowed[0] } : { type: 'any' };
+      }
+    }
   }
 
   return result;

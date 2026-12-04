@@ -370,6 +370,19 @@ function normalizeSchemaNode(value) {
     else if (Array.isArray(schema.type)) {
         schema.type = schema.type.map((type) => (typeof type === 'string' ? type.toLowerCase() : type));
     }
+    if ('propertyOrdering' in schema)
+        delete schema.propertyOrdering;
+    if (typeof schema.nullable === 'boolean') {
+        if (schema.nullable) {
+            if (typeof schema.type === 'string' && schema.type !== 'null') {
+                schema.type = [schema.type, 'null'];
+            }
+            else if (Array.isArray(schema.type) && !schema.type.includes('null')) {
+                schema.type = [...schema.type, 'null'];
+            }
+        }
+        delete schema.nullable;
+    }
     // Gemini's protobuf JSON can serialize these int64 bounds as decimal strings.
     // Do not silently round, truncate, or reinterpret malformed schema values.
     for (const keyword of SCHEMA_INTEGER_BOUNDS) {

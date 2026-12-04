@@ -84,8 +84,16 @@ interface GeminiRequestBody {
   systemInstruction?: { parts: GeminiPart[] };
   contents?: GeminiContent[];
   tools?: GeminiTool[];
+  toolConfig?: {
+    functionCallingConfig?: {
+      mode?: string;
+      allowedFunctionNames?: string[];
+    };
+  };
   generationConfig?: {
     temperature?: number;
+    topP?: number;
+    stopSequences?: string[];
     maxOutputTokens?: number;
   };
 }
@@ -113,9 +121,12 @@ interface OpenAIRequestBody {
   model: string;
   messages: OpenAIMessage[];
   temperature?: number;
+  top_p?: number;
+  stop?: string[];
   max_tokens?: number;
   max_completion_tokens?: number;
   tools?: OpenAITool[];
+  tool_choice?: 'auto' | 'none' | 'required' | { type: 'function'; function: { name: string } };
   stream?: boolean;
 }
 
@@ -386,22 +397,41 @@ export function mapGeminiToOpenAI(
   const isThinkingModel = /thinking|reasoning/i.test(lowerName);
   const isReasoningModel = /(^|\/|^openai\/)(o1|o3|o4)(-|$|mini|pro)/i.test(lowerName);
   const is41Model = /(^|\/|^openai\/)(gpt-)?4\.1(-|mini|nano)/i.test(lowerName);
-  const is5Pro = /(^|\/|^openai\/)(gpt-)?5\.5-pro/i.test(lowerName);
-  const is5Thinking = /(^|\/|^openai\/)(gpt-)?5\.4/i.test(lowerName);
-  const needsCompletionTokens = isThinkingModel || isReasoningModel || is41Model || is5Pro || is5Thinking;
+  const is5Model = /(^|\/|^openai\/)(gpt-)?5(?:\.\d+)?(?:-|$)/i.test(lowerName);
+  const needsCompletionTokens = isThinkingModel || isReasoningModel || is41Model || is5Model;
   const needsNoTemperature = isThinkingModel || isReasoningModel;
 
   const maxTokens = geminiBody.generationConfig?.maxOutputTokens ?? 4000;
+  const temp = geminiBody.generationConfig?.temperature;
+  const topP = geminiBody.generationConfig?.topP;
+  const stopSequences = Array.isArray(geminiBody.generationConfig?.stopSequences)
+    ? geminiBody.generationConfig.stopSequences.filter((s): s is string => typeof s === 'string' && s.length > 0)
+    : [];
   const payload: OpenAIRequestBody = {
     model: modelName,
     messages,
-    ...(needsNoTemperature ? {} : { temperature: geminiBody.generationConfig?.temperature ?? 0.7 }),
+    ...(!needsNoTemperature && temp !== undefined && temp !== null ? { temperature: temp } : {}),
+    ...(!needsNoTemperature && topP !== undefined && topP !== null ? { top_p: topP } : {}),
+    ...(stopSequences.length > 0 ? { stop: stopSequences } : {}),
     ...(needsCompletionTokens ? { max_completion_tokens: maxTokens } : { max_tokens: maxTokens }),
   };
 
   if (geminiBody.tools && Array.isArray(geminiBody.tools)) {
     const openaiTools = mapGeminiToolsToOpenAI(geminiBody.tools);
-    if (openaiTools.length > 0) payload.tools = openaiTools;
+    if (openaiTools.length > 0) {
+      payload.tools = openaiTools;
+      const fcConfig = geminiBody.toolConfig?.functionCallingConfig;
+      const mode = typeof fcConfig?.mode === 'string' ? fcConfig.mode.toUpperCase() : undefined;
+      if (mode === 'AUTO') payload.tool_choice = 'auto';
+      else if (mode === 'NONE') payload.tool_choice = 'none';
+      else if (mode === 'ANY') {
+        const allowed = Array.isArray(fcConfig?.allowedFunctionNames)
+          ? fcConfig.allowedFunctionNames.filter((n): n is string => typeof n === 'string' && n.length > 0)
+          : [];
+        payload.tool_choice =
+          allowed.length === 1 ? { type: 'function', function: { name: allowed[0] } } : 'required';
+      }
+    }
   }
 
   return payload;

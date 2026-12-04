@@ -313,11 +313,47 @@ describe('mapGeminiToOpenAI', () => {
     expect(result.max_tokens).toBe(2000);
   });
 
-  it('should use defaults when generationConfig is missing', () => {
+  it('should omit temperature and use default max_tokens when generationConfig is missing', () => {
     const body = { contents: [] };
     const result = mapGeminiToOpenAI(body, 'gpt-4o');
-    expect(result.temperature).toBe(0.7);
+    expect(result.temperature).toBeUndefined();
     expect(result.max_tokens).toBe(4000);
+  });
+
+  it('forwards topP, stopSequences, and toolConfig functionCallingConfig to OpenAI payload', () => {
+    const tools = [{ functionDeclarations: [{ name: 'lookup', description: 'Lookup', parameters: { type: 'OBJECT' } }] }];
+    const base = {
+      contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+      tools,
+      generationConfig: { topP: 0.92, stopSequences: ['END', 'STOP'] },
+    };
+    const autoRes = mapGeminiToOpenAI({ ...base, toolConfig: { functionCallingConfig: { mode: 'AUTO' } } }, 'glm-5.4');
+    expect(autoRes.top_p).toBe(0.92);
+    expect(autoRes.stop).toEqual(['END', 'STOP']);
+    expect(autoRes.tool_choice).toBe('auto');
+
+    const anyRes = mapGeminiToOpenAI({ ...base, toolConfig: { functionCallingConfig: { mode: 'ANY' } } }, 'glm-5.4');
+    expect(anyRes.tool_choice).toBe('required');
+
+    const namedRes = mapGeminiToOpenAI(
+      { ...base, toolConfig: { functionCallingConfig: { mode: 'ANY', allowedFunctionNames: ['lookup'] } } },
+      'glm-5.4',
+    );
+    expect(namedRes.tool_choice).toEqual({ type: 'function', function: { name: 'lookup' } });
+
+    const noneRes = mapGeminiToOpenAI({ ...base, toolConfig: { functionCallingConfig: { mode: 'NONE' } } }, 'glm-5.4');
+    expect(noneRes.tool_choice).toBe('none');
+  });
+
+  it('uses max_completion_tokens for general GPT-5 family models without matching non-GPT 5.x models', () => {
+    for (const name of ['gpt-5', 'gpt-5-mini', 'openai/gpt-5.2', 'gpt-5.4']) {
+      const result = mapGeminiToOpenAI({ contents: [], generationConfig: { maxOutputTokens: 2048 } }, name);
+      expect(result.max_completion_tokens).toBe(2048);
+      expect(result.max_tokens).toBeUndefined();
+    }
+    const glm = mapGeminiToOpenAI({ contents: [], generationConfig: { maxOutputTokens: 2048 } }, 'glm-5.4');
+    expect(glm.max_tokens).toBe(2048);
+    expect(glm.max_completion_tokens).toBeUndefined();
   });
 
   it('should convert Gemini tools to OpenAI format', () => {
